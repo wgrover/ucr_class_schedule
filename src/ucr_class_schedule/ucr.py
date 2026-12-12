@@ -1,11 +1,3 @@
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#     "textual>=0.85.0",
-#     "httpx>=0.27.0",
-# ]
-# ///
-
 import html
 import re
 from typing import Any
@@ -353,7 +345,7 @@ class UCRScheduleApp(App):
 
     @on(Select.Changed, "#term-select")
     def handle_term_change(self, event: Select.Changed) -> None:
-        if self._initializing or event.value in (Select.BLANK, Select.NULL):
+        if self._initializing or event.value in (Select.BLANK, None):
             return
         self.reload_subjects_and_search(str(event.value))
 
@@ -386,7 +378,7 @@ class UCRScheduleApp(App):
 
     @on(Select.Changed, "#subject-select")
     def handle_subject_change(self, event: Select.Changed) -> None:
-        if self._initializing or event.value in (Select.BLANK, Select.NULL):
+        if self._initializing or event.value in (Select.BLANK, None):
             return
         self.run_search()
 
@@ -405,7 +397,7 @@ class UCRScheduleApp(App):
         subj_val = self.query_one("#subject-select", Select).value
         course_num = self.query_one("#course-input", Input).value
 
-        if term_val in (Select.BLANK, Select.NULL) or subj_val in (Select.BLANK, Select.NULL):
+        if term_val in (Select.BLANK, None) or subj_val in (Select.BLANK, None):
             return
 
         term_code = str(term_val)
@@ -490,7 +482,7 @@ class UCRScheduleApp(App):
         if event.row_key is None or event.row_key.value is None:
             return
         term_val = self.query_one("#term-select", Select).value
-        if term_val in (Select.BLANK, Select.NULL):
+        if term_val in (Select.BLANK, None):
             return
         self.render_section_details(str(term_val), str(event.row_key.value))
 
@@ -609,6 +601,11 @@ class UCRScheduleApp(App):
         await self.banner.close()
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Run the UCR Schedule TUI application."""
     app = UCRScheduleApp()
     app.run()
+
+
+if __name__ == "__main__":
+    main()
