@@ -1,3 +1,4 @@
+import asyncio
 import html
 import re
 from typing import Any
@@ -6,7 +7,7 @@ import httpx
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Button,
     DataTable,
@@ -17,8 +18,16 @@ from textual.widgets import (
     Select,
     Static,
 )
+from textual.worker import get_current_worker
 
 BASE_URL = "https://registrationssb.ucr.edu/StudentRegistrationSsb/ssb"
+HISTORY_CONCURRENCY = 4
+
+# Column width caps to balance readability without horizontal scrolling
+RESULTS_TITLE_WIDTH = 28
+RESULTS_INSTRUCTOR_WIDTH = 21
+HISTORY_DATETIME_WIDTH = 20
+HISTORY_INSTRUCTOR_WIDTH = 18
 
 DAY_MAP = [
     ("monday", "M"),
@@ -29,6 +38,14 @@ DAY_MAP = [
     ("saturday", "S"),
     ("sunday", "U"),
 ]
+
+
+def truncate_text(text: str, max_width: int) -> str:
+    if len(text) <= max_width:
+        return text
+    if max_width <= 1:
+        return text[:max_width]
+    return text[: max_width - 1].rstrip() + "…"
 
 
 def clean_html(raw: str | None) -> str:
@@ -81,6 +98,16 @@ def clean_prerequisites(raw: str | None) -> str:
     return "\n".join(cleaned_lines).strip() or "None listed."
 
 
+def clean_term_desc(desc: str | None, *, compact: bool = False) -> str:
+    if not desc:
+        return "Unknown"
+    cleaned = html.unescape(desc).strip()
+    cleaned = re.sub(r"\s*\(View Only\)\s*$", "", cleaned, flags=re.IGNORECASE)
+    if compact:
+        cleaned = re.sub(r"\s+Quarter\b", "", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
 def format_time(hhmm: str | None) -> str:
     if not hhmm or len(hhmm) != 4 or not hhmm.isdigit():
         return ""
@@ -91,9 +118,57 @@ def format_time(hhmm: str | None) -> str:
     return f"{display_hour}:{minute} {suffix}"
 
 
+def format_time_range(
+    begin_hhmm: str | None, end_hhmm: str | None, *, compact: bool = False
+) -> str:
+    b_time = format_time(begin_hhmm)
+    e_time = format_time(end_hhmm)
+    if not (b_time and e_time):
+        return "TBA"
+    if not compact:
+        return f"{b_time}-{e_time}"
+
+    b_clock, b_ampm = b_time.split(" ")
+    e_clock, e_ampm = e_time.split(" ")
+    b_suffix = b_ampm[0].lower()
+    e_suffix = e_ampm[0].lower()
+    if b_suffix == e_suffix:
+        return f"{b_clock}-{e_clock}{e_suffix}"
+    return f"{b_clock}{b_suffix}-{e_clock}{e_suffix}"
+
+
 def format_days(mt: dict[str, Any]) -> str:
     days = "".join(code for key, code in DAY_MAP if mt.get(key))
     return days or "TBA"
+
+
+def format_schedule(sec: dict[str, Any], *, compact: bool = False) -> str:
+    meetings = sec.get("meetingsFaculty") or []
+    sched_parts: list[str] = []
+    for m in meetings:
+        mt = m.get("meetingTime") or {}
+        days = format_days(mt)
+        time_range = format_time_range(
+            mt.get("beginTime"), mt.get("endTime"), compact=compact
+        )
+        if days == "TBA" and time_range == "TBA":
+            sched_parts.append("TBA")
+        else:
+            sched_parts.append(f"{days} {time_range}")
+    return "; ".join(sched_parts) if sched_parts else "TBA"
+
+
+def format_instructor(sec: dict[str, Any]) -> str:
+    faculty = sec.get("faculty") or []
+    if not faculty:
+        return "TBA"
+    ordered = sorted(faculty, key=lambda f: not f.get("primaryIndicator"))
+    names: list[str] = []
+    for f in ordered:
+        name = html.unescape(f.get("displayName", "")).strip()
+        if name and name not in names:
+            names.append(name)
+    return ", ".join(names) or "TBA"
 
 
 def row_style_for_type(sched_type: str) -> str:
@@ -126,15 +201,26 @@ class BannerClient:
         )
         self.current_term: str | None = None
 
+    async def init_session(self) -> None:
+        resp = await self.client.get("/term/termSelection", params={"mode": "search"})
+        resp.raise_for_status()
+
     async def get_terms(self) -> list[tuple[str, str]]:
-        await self.client.get("/term/termSelection", params={"mode": "search"})
+        await self.init_session()
         resp = await self.client.get(
             "/classSearch/getTerms",
-            params={"searchTerm": "", "offset": 1, "max": 25},
+            params={"searchTerm": "", "offset": 1, "max": 500},
         )
         resp.raise_for_status()
         data = resp.json()
-        return [(html.unescape(t["description"]), t["code"]) for t in data]
+        seen: set[str] = set()
+        terms: list[tuple[str, str]] = []
+        for t in data:
+            code = str(t["code"])
+            if code not in seen:
+                seen.add(code)
+                terms.append((html.unescape(t["description"]), code))
+        return terms
 
     async def select_term(self, term_code: str) -> None:
         resp = await self.client.post(
@@ -255,13 +341,39 @@ class UCRScheduleApp(App):
         border-bottom: heavy $accent;
     }
 
-    #details-pane {
+    #bottom-pane {
         height: 1fr;
+    }
+
+    #details-pane {
+        width: 1fr;
+        height: 100%;
         padding: 1 2;
         background: $surface;
+        border-right: heavy $accent;
     }
 
     #details-content {
+        width: 100%;
+    }
+
+    #history-pane {
+        width: 1fr;
+        height: 100%;
+        background: $surface;
+    }
+
+    #history-header {
+        height: 1;
+        width: 100%;
+        padding: 0 1;
+        background: $panel;
+        color: $text;
+        text-style: bold;
+    }
+
+    #history-table {
+        height: 1fr;
         width: 100%;
     }
     """
@@ -275,8 +387,11 @@ class UCRScheduleApp(App):
     def __init__(self) -> None:
         super().__init__()
         self.banner = BannerClient()
+        self.terms: list[tuple[str, str]] = []
         self.sections: dict[str, dict[str, Any]] = {}
         self.extra_cache: dict[tuple[str, str], dict[str, str]] = {}
+        self.history_cache: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self._active_section_key: tuple[str, str] | None = None
         self._initializing = True
 
     def compose(self) -> ComposeResult:
@@ -288,16 +403,20 @@ class UCRScheduleApp(App):
             yield Button("Search", variant="primary", id="search-btn")
         yield Label("Connecting to UCR Banner...", id="status-bar")
         yield DataTable(id="results-table", cursor_type="row")
-        with VerticalScroll(id="details-pane"):
-            yield Static(
-                "Select a class above to inspect instructor, meetings, seats, and prerequisites.",
-                id="details-content",
-            )
+        with Horizontal(id="bottom-pane"):
+            with VerticalScroll(id="details-pane"):
+                yield Static(
+                    "Select a class above to inspect instructor, meetings, seats, and prerequisites.",
+                    id="details-content",
+                )
+            with Vertical(id="history-pane"):
+                yield Label("Previous Offerings", id="history-header")
+                yield DataTable(id="history-table", cursor_type="row")
         yield Footer()
 
     async def on_mount(self) -> None:
-        table = self.query_one("#results-table", DataTable)
-        table.add_columns(
+        results_table = self.query_one("#results-table", DataTable)
+        results_table.add_columns(
             "CRN",
             "Course",
             "Sec",
@@ -308,9 +427,17 @@ class UCRScheduleApp(App):
             "Seats",
             "Waitlist",
         )
+
+        history_table = self.query_one("#history-table", DataTable)
+        history_table.add_columns(
+            "Year/Quarter",
+            "Day/Time",
+            "Instructor",
+            "Seats",
+        )
         self.initialize_banner()
 
-    @work(exclusive=True)
+    @work(exclusive=True, group="search")
     async def initialize_banner(self) -> None:
         status = self.query_one("#status-bar", Label)
         term_select = self.query_one("#term-select", Select)
@@ -322,6 +449,7 @@ class UCRScheduleApp(App):
                 status.update("No terms returned by UCR Banner.")
                 return
 
+            self.terms = terms
             term_select.set_options(terms)
             latest_term = terms[0][1]
             term_select.value = latest_term
@@ -349,7 +477,7 @@ class UCRScheduleApp(App):
             return
         self.reload_subjects_and_search(str(event.value))
 
-    @work(exclusive=True)
+    @work(exclusive=True, group="search")
     async def reload_subjects_and_search(self, term_code: str) -> None:
         status = self.query_one("#status-bar", Label)
         subject_select = self.query_one("#subject-select", Select)
@@ -391,7 +519,7 @@ class UCRScheduleApp(App):
     def action_focus_course(self) -> None:
         self.query_one("#course-input", Input).focus()
 
-    @work(exclusive=True)
+    @work(exclusive=True, group="search")
     async def run_search(self) -> None:
         term_val = self.query_one("#term-select", Select).value
         subj_val = self.query_one("#subject-select", Select).value
@@ -405,6 +533,8 @@ class UCRScheduleApp(App):
         status = self.query_one("#status-bar", Label)
         table = self.query_one("#results-table", DataTable)
         details = self.query_one("#details-content", Static)
+        history_table = self.query_one("#history-table", DataTable)
+        history_header = self.query_one("#history-header", Label)
 
         query_label = f"{subject} {course_num}".strip()
         status.update(f"Searching {query_label} in term {term_code}...")
@@ -415,12 +545,19 @@ class UCRScheduleApp(App):
             status.update(f"Search failed: {exc}")
             return
 
+        self._active_section_key = None
         table.clear()
         self.sections.clear()
 
         if not results:
+            self.workers.cancel_group(self, "details")
+            self.workers.cancel_group(self, "history")
+            history_table.clear()
+            history_header.update("Previous Offerings")
             status.update(f"0 sections found for {query_label}.")
-            details.update(f"[b]No classes found[/b] for [cyan]{query_label}[/cyan] in term {term_code}.")
+            details.update(
+                f"[b]No classes found[/b] for [cyan]{query_label}[/cyan] in term {term_code}."
+            )
             return
 
         for sec in results:
@@ -429,31 +566,19 @@ class UCRScheduleApp(App):
 
             course_str = f"{sec.get('subject', '')} {sec.get('courseNumber', '')}"
             sec_num = str(sec.get("sequenceNumber", ""))
-            title = html.unescape(sec.get("courseTitle", ""))
-            sched_type = html.unescape(sec.get("scheduleTypeDescription", ""))
-
-            faculty = sec.get("faculty") or []
-            primary = next(
-                (f for f in faculty if f.get("primaryIndicator")),
-                faculty[0] if faculty else None,
+            title = truncate_text(
+                html.unescape(sec.get("courseTitle", "")), RESULTS_TITLE_WIDTH
             )
-            instructor = html.unescape(primary["displayName"]) if primary else "TBA"
+            sched_type = html.unescape(sec.get("scheduleTypeDescription", ""))
+            instructor = truncate_text(
+                format_instructor(sec), RESULTS_INSTRUCTOR_WIDTH
+            )
+            schedule_summary = format_schedule(sec)
 
-            meetings = sec.get("meetingsFaculty") or []
-            sched_parts = []
-            for m in meetings:
-                mt = m.get("meetingTime") or {}
-                days = format_days(mt)
-                b_time = format_time(mt.get("beginTime"))
-                e_time = format_time(mt.get("endTime"))
-                time_range = f"{b_time}-{e_time}" if b_time and e_time else "TBA"
-                sched_parts.append(f"{days} {time_range}")
-            schedule_summary = "; ".join(sched_parts) if sched_parts else "TBA"
-
-            seats_avail = sec.get("seatsAvailable", 0)
-            max_enroll = sec.get("maximumEnrollment", 0)
-            wait_avail = sec.get("waitAvailable", 0)
-            wait_cap = sec.get("waitCapacity", 0)
+            seats_avail = sec.get("seatsAvailable") or 0
+            max_enroll = sec.get("maximumEnrollment") or 0
+            wait_avail = sec.get("waitAvailable") or 0
+            wait_cap = sec.get("waitCapacity") or 0
 
             seats_str = f"{seats_avail}/{max_enroll}"
             wait_str = f"{wait_avail}/{wait_cap}" if wait_cap else "-"
@@ -471,14 +596,13 @@ class UCRScheduleApp(App):
                 wait_str,
             ]
             styled_row = [Text(val, style=style) for val in cells]
-            if seats_avail == 0:
-                # When a class is full, color the seat count red.
+            if seats_avail <= 0:
                 styled_row[7].style = "red"
             table.add_row(*styled_row, key=crn)
 
         status.update(f"Showing {len(results)} section(s) for {query_label}.")
         first_crn = str(results[0].get("courseReferenceNumber", ""))
-        self.render_section_details(term_code, first_crn)
+        self._select_section(term_code, first_crn)
 
     @on(DataTable.RowHighlighted, "#results-table")
     def handle_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -487,10 +611,19 @@ class UCRScheduleApp(App):
         term_val = self.query_one("#term-select", Select).value
         if term_val in (Select.BLANK, None):
             return
-        self.render_section_details(str(term_val), str(event.row_key.value))
+        self._select_section(str(term_val), str(event.row_key.value))
 
-    @work(exclusive=True)
+    def _select_section(self, term_code: str, crn: str) -> None:
+        key = (term_code, crn)
+        if self._active_section_key == key:
+            return
+        self._active_section_key = key
+        self.render_section_details(term_code, crn)
+        self.load_section_history(term_code, crn)
+
+    @work(exclusive=True, group="details")
     async def render_section_details(self, term_code: str, crn: str) -> None:
+        worker = get_current_worker()
         sec = self.sections.get(crn)
         if not sec:
             return
@@ -502,13 +635,169 @@ class UCRScheduleApp(App):
         if cache_key not in self.extra_cache:
             self.extra_cache[cache_key] = await self.banner.get_section_details(term_code, crn)
 
-        table = self.query_one("#results-table", DataTable)
-        if table.row_count > 0:
-            current_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
-            if current_key and str(current_key.value) == crn:
-                details_widget.update(
-                    self._build_details_markup(sec, extra=self.extra_cache[cache_key])
+        if worker.is_cancelled or self._active_section_key != (term_code, crn):
+            return
+
+        details_widget.update(
+            self._build_details_markup(sec, extra=self.extra_cache[cache_key])
+        )
+
+    @work(exclusive=True, group="history")
+    async def load_section_history(self, term_code: str, crn: str) -> None:
+        worker = get_current_worker()
+        sec = self.sections.get(crn)
+        if not sec:
+            return
+
+        subject = str(sec.get("subject", "")).strip()
+        course_num = str(sec.get("courseNumber", "")).strip()
+        seq_num = str(sec.get("sequenceNumber", "")).strip()
+        label_prefix = f"Previous Offerings — {subject} {course_num} Sec {seq_num}"
+
+        history_header = self.query_one("#history-header", Label)
+        history_table = self.query_one("#history-table", DataTable)
+
+        previous_terms = [
+            (desc, code) for desc, code in self.terms if code < term_code
+        ]
+        if not previous_terms:
+            history_table.clear()
+            history_header.update(f"{label_prefix} (no earlier quarters on Banner)")
+            return
+
+        total_terms = len(previous_terms)
+        matches_by_term: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        uncached_terms: list[tuple[str, str]] = []
+
+        for t_desc, t_code in previous_terms:
+            cache_key = (t_code, subject, course_num)
+            if cache_key in self.history_cache:
+                matched = [
+                    (t_desc, s)
+                    for s in self.history_cache[cache_key]
+                    if str(s.get("sequenceNumber", "")).strip() == seq_num
+                ]
+                if matched:
+                    matches_by_term[t_code] = matched
+            else:
+                uncached_terms.append((t_desc, t_code))
+
+        checked = total_terms - len(uncached_terms)
+        self._render_history_table(matches_by_term)
+
+        if not uncached_terms:
+            found_count = sum(len(items) for items in matches_by_term.values())
+            history_header.update(
+                f"{label_prefix} ({found_count} found across {total_terms} quarters)"
+            )
+            return
+
+        history_header.update(
+            f"{label_prefix} (checking {checked}/{total_terms} quarters...)"
+        )
+
+        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        for item in uncached_terms:
+            queue.put_nowait(item)
+
+        async def fetch_worker() -> None:
+            nonlocal checked
+            client = BannerClient()
+            try:
+                await client.init_session()
+                while not queue.empty():
+                    if worker.is_cancelled or self._active_section_key != (term_code, crn):
+                        return
+                    try:
+                        t_desc, t_code = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+
+                    try:
+                        raw_results = await client.search_classes(t_code, subject, course_num)
+                        exact_course = [
+                            s
+                            for s in raw_results
+                            if str(s.get("subject", "")).strip() == subject
+                            and str(s.get("courseNumber", "")).strip() == course_num
+                        ]
+                        self.history_cache[(t_code, subject, course_num)] = exact_course
+                        matched = [
+                            (t_desc, s)
+                            for s in exact_course
+                            if str(s.get("sequenceNumber", "")).strip() == seq_num
+                        ]
+                    except Exception:
+                        matched = []
+
+                    checked += 1
+                    if worker.is_cancelled or self._active_section_key != (term_code, crn):
+                        return
+
+                    if matched:
+                        matches_by_term[t_code] = matched
+                        self._render_history_table(matches_by_term)
+
+                    history_header.update(
+                        f"{label_prefix} (checking {checked}/{total_terms} quarters...)"
+                    )
+            finally:
+                await client.close()
+
+        worker_count = min(HISTORY_CONCURRENCY, len(uncached_terms))
+        tasks = [asyncio.create_task(fetch_worker()) for _ in range(worker_count)]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        if worker.is_cancelled or self._active_section_key != (term_code, crn):
+            return
+
+        found_count = sum(len(items) for items in matches_by_term.values())
+        if found_count:
+            history_header.update(
+                f"{label_prefix} ({found_count} found across {total_terms} quarters)"
+            )
+        else:
+            history_header.update(
+                f"{label_prefix} (none found across {total_terms} quarters)"
+            )
+
+    def _render_history_table(
+        self, matches_by_term: dict[str, list[tuple[str, dict[str, Any]]]]
+    ) -> None:
+        history_table = self.query_one("#history-table", DataTable)
+        history_table.clear()
+
+        for t_code in sorted(matches_by_term.keys(), reverse=True):
+            for idx, (t_desc, sec) in enumerate(matches_by_term[t_code]):
+                quarter_str = clean_term_desc(
+                    sec.get("termDesc") or t_desc, compact=True
                 )
+                schedule_str = truncate_text(
+                    format_schedule(sec, compact=True), HISTORY_DATETIME_WIDTH
+                )
+                instructor_str = truncate_text(
+                    format_instructor(sec), HISTORY_INSTRUCTOR_WIDTH
+                )
+
+                seats_avail = sec.get("seatsAvailable") or 0
+                max_enroll = sec.get("maximumEnrollment") or 0
+                seats_str = f"{seats_avail}/{max_enroll}"
+
+                sched_type = html.unescape(sec.get("scheduleTypeDescription", ""))
+                style = row_style_for_type(sched_type)
+                cells = [quarter_str, schedule_str, instructor_str, seats_str]
+                styled_row = [Text(val, style=style) for val in cells]
+                if seats_avail <= 0:
+                    styled_row[3].style = "red"
+
+                crn = sec.get("courseReferenceNumber", idx)
+                history_table.add_row(*styled_row, key=f"{t_code}:{crn}:{idx}")
 
     def _build_details_markup(
         self, sec: dict[str, Any], extra: dict[str, str] | None
