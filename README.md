@@ -6,6 +6,6 @@ Terminal-based interface for browsing the class schedule at the University of Ca
 
 To install, download and run `pip3 install .`
 
-To run, open a new shell and run `ucr_class_schedule.py`
+To run, open a new shell and run `ucr_class_schedule`
 
 Tested on MacOS in Ghostty.
