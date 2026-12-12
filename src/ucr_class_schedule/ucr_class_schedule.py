@@ -471,6 +471,9 @@ class UCRScheduleApp(App):
                 wait_str,
             ]
             styled_row = [Text(val, style=style) for val in cells]
+            if seats_avail == 0:
+                # When a class is full, color the seat count red.
+                styled_row[7].style = "red"
             table.add_row(*styled_row, key=crn)
 
         status.update(f"Showing {len(results)} section(s) for {query_label}.")
